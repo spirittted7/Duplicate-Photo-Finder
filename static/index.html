@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>Поиск дубликатов изображений</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 0; background: #f4f4f4; }
+    .top { background: #fff; padding: 12px 20px; border-bottom: 1px solid #ccc; position: sticky; top: 0; z-index: 5; }
+    .top input[type=text] { width: 380px; padding: 6px; }
+    button { padding: 6px 12px; cursor: pointer; }
+    #undoButton { font-size: 18px; padding: 2px 10px; margin-left: 10px; }
+    #deleteButton { background: #c0392b; color: #fff; border: none; margin-left: 10px; }
+    #deleteButton:disabled { background: #bbb; cursor: default; }
+    #status, #summary { margin-top: 8px; color: #333; }
+    #message { margin: 10px 20px; color: #a00; }
+    .settings { background: #fff; border: 1px solid #ccc; margin: 12px 20px; padding: 8px 12px; }
+    .settings summary { cursor: pointer; font-weight: bold; }
+    .mode { margin-top: 10px; font-weight: bold; }
+    .fields { margin: 6px 0 0 24px; }
+    .fields label { display: inline-block; width: 330px; margin: 2px 0; }
+    .fields input { width: 60px; }
+    .hint { color: #666; font-size: 12px; margin: 4px 0 0 24px; }
+    .group { background: #fff; border: 1px solid #ccc; margin: 12px 20px; padding: 10px; }
+    .group h3 { margin: 0 0 8px 0; font-size: 15px; }
+    .cards { display: flex; flex-wrap: wrap; gap: 10px; }
+    .card { width: 190px; border: 3px solid #c0392b; padding: 6px; font-size: 12px; background: #fafafa; }
+    .card.original { border-color: #27ae60; }
+    .card img { width: 100%; height: 150px; object-fit: contain; background: #eee; cursor: pointer; }
+    .card .name { word-break: break-all; margin: 4px 0; }
+    .card .label { font-weight: bold; }
+    .card button { font-size: 11px; padding: 3px 6px; margin-top: 4px; }
+  </style>
+</head>
+<body>
+  <div class="top">
+    <button onclick="chooseFolder()">Файл → Выбрать папку…</button>
+    <input type="text" id="folder" placeholder="или вставьте путь к папке">
+    <button id="scanButton" onclick="startScan()">Найти дубликаты</button>
+    <button id="undoButton" onclick="undo()" title="Отменить последнее действие (Ctrl+Z)" disabled>↶</button>
+    <button id="deleteButton" onclick="deleteDuplicates()" disabled>Удалить дубликаты</button>
+    <div id="status"></div>
+    <div id="summary"></div>
+  </div>
+
+  <details class="settings" open>
+    <summary>Настройки поиска</summary>
+
+    <div class="mode">
+      <label><input type="checkbox" id="use_fast" onchange="updateEnabled()"> Быстрая проверка: быстрее, но менее точная</label>
+    </div>
+    <div class="fields">
+      <label>Считать дубликатами при сходстве от, %</label><input type="number" id="fast_sure" min="0" max="100"><br>
+      <label>Считать разными при сходстве не выше, %</label><input type="number" id="fast_min" min="0" max="100">
+    </div>
+    <div class="hint">Пары между этими значениями неясны: их проверяет тщательная проверка. Если она выключена, такие пары дубликатами не считаются.</div>
+
+    <div class="mode">
+      <label><input type="checkbox" id="use_thorough" onchange="updateEnabled()"> Тщательная проверка: точнее, но дольше</label>
+    </div>
+    <div class="fields">
+      <label>Сходство по общему виду, %</label><input type="number" id="phash" min="0" max="100"><br>
+      <label>Сходство по цвету, %</label><input type="number" id="geeqie" min="0" max="100"><br>
+      <label>Сходство по яркости (чёрно-белое), %</label><input type="number" id="geeqie_gray" min="0" max="100"><br>
+      <label>Обрезанные копии: доля совпавших точек, %</label><input type="number" id="crop_percent" min="0" max="100"><br>
+      <label>Обрезанные копии: доля кадра, %</label><input type="number" id="crop_coverage" min="0" max="100">
+    </div>
+    <div class="hint">Чем выше порог, тем строже проверка: меньше ложных совпадений, но можно пропустить настоящие.</div>
+
+    <p><button onclick="resetSettings()">Сбросить настройки по умолчанию</button></p>
+  </details>
+
+  <div id="message"></div>
+  <div id="results"></div>
+
+<script>
+  const CHECKBOXES = ["use_fast", "use_thorough"];
+  const NUMBERS = ["fast_sure", "fast_min", "phash", "geeqie", "geeqie_gray", "crop_percent", "crop_coverage"];
+  const FAST_FIELDS = ["fast_sure", "fast_min"];
+
+  // Каждая группа: {files: [...], methods: [...]}; у каждого файла есть keep: true - оригинал (останется)
+  let groups = [];
+  let undoStack = [];   // прошлые состояния groups (для кнопки «отменить»)
+
+  function say(text) { document.getElementById("message").textContent = text; }
+
+  // ---------- настройки ----------
+  function applySettings(values) {
+    CHECKBOXES.forEach(id => { document.getElementById(id).checked = values[id]; });
+    NUMBERS.forEach(id => { document.getElementById(id).value = values[id]; });
+    updateEnabled();
+  }
+
+  function readSettings() {
+    const values = {};
+    CHECKBOXES.forEach(id => { values[id] = document.getElementById(id).checked; });
+    NUMBERS.forEach(id => { values[id] = Number(document.getElementById(id).value); });
+    return values;
+  }
+
+  // Поля выключенной проверки недоступны
+  function updateEnabled() {
+    const fastOn = document.getElementById("use_fast").checked;
+    const thoroughOn = document.getElementById("use_thorough").checked;
+    NUMBERS.forEach(id => {
+      document.getElementById(id).disabled = FAST_FIELDS.includes(id) ? !fastOn : !thoroughOn;
+    });
+  }
+
+  async function resetSettings() {
+    applySettings(await (await fetch("/api/defaults")).json());
+  }
+
+  // ---------- поиск ----------
+  async function chooseFolder() {
+    const answer = await (await fetch("/api/choose-folder", { method: "POST" })).json();
+    if (answer.folder) document.getElementById("folder").value = answer.folder;
+    say(answer.error || "");
+  }
+
+  async function startScan() {
+    const folder = document.getElementById("folder").value.trim();
+    say("");
+    const response = await fetch("/api/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ folder: folder, settings: readSettings() }),
+    });
+    if (!response.ok) {
+      say((await response.json()).detail);
+      return;
+    }
+    groups = [];
+    undoStack = [];
+    render();
+    document.getElementById("scanButton").disabled = true;
+    waitForScan();
+  }
+
+  async function waitForScan() {
+    const status = await (await fetch("/api/status")).json();
+    let text = status.stage;
+    if (status.total > 0) text += ": " + status.done + " из " + status.total;
+    document.getElementById("status").textContent = text;
+
+    if (status.running) {
+      setTimeout(waitForScan, 1000);
+      return;
+    }
+    document.getElementById("scanButton").disabled = false;
+    document.getElementById("status").textContent = "";
+    if (status.error) {
+      say("Ошибка: " + status.error);
+      return;
+    }
+    showResult();
+  }
+
+  async function showResult() {
+    const data = await (await fetch("/api/result")).json();
+    // Сначала оригиналом помечена только первая (самая большая) картинка группы
+    groups = data.groups.map(g => ({
+      files: g.files.map((file, i) => ({ ...file, keep: i === 0 })),
+      methods: g.methods,
+    }));
+    undoStack = [];
+    let text = data.notes.join(" ");
+    if (data.skipped.length > 0) text += " Не удалось прочитать файлов: " + data.skipped.length + ".";
+    say(text);
+    render();
+  }
+
+  // ---------- показ результатов ----------
+  function render() {
+    const results = document.getElementById("results");
+    results.innerHTML = "";
+    document.getElementById("undoButton").disabled = (undoStack.length === 0);
+
+    let toDelete = 0;
+    groups.forEach((group, g) => {
+      const box = document.createElement("div");
+      box.className = "group";
+      const title = document.createElement("h3");
+      title.textContent = "Группа " + (g + 1) + " (найдено: " + group.methods.join(", ") + ")";
+      box.appendChild(title);
+
+      const cards = document.createElement("div");
+      cards.className = "cards";
+      group.files.forEach((file, f) => {
+        if (!file.keep) toDelete++;
+        cards.appendChild(makeCard(file, g, f));
+      });
+      box.appendChild(cards);
+      results.appendChild(box);
+    });
+
+    document.getElementById("summary").textContent =
+      groups.length === 0 ? "" : "Групп: " + groups.length + ". Будет удалено файлов: " + toDelete;
+    document.getElementById("deleteButton").disabled = (toDelete === 0);
+  }
+
+  function makeCard(file, g, f) {
+    const card = document.createElement("div");
+    card.className = "card" + (file.keep ? " original" : "");
+
+    const img = document.createElement("img");
+    img.src = "/thumb?path=" + encodeURIComponent(file.path);
+    img.title = "Открыть в полном размере";
+    img.onclick = () => window.open("/image?path=" + encodeURIComponent(file.path));
+    card.appendChild(img);
+
+    const name = document.createElement("div");
+    name.className = "name";
+    name.textContent = file.name + " (" + file.size_kb + " КБ)";
+    name.title = file.folder;
+    card.appendChild(name);
+
+    const label = document.createElement("div");
+    label.className = "label";
+    label.textContent = file.keep ? "Оригинал (останется)" : "Дубликат (будет удалён)";
+    card.appendChild(label);
+
+    const toggle = document.createElement("button");
+    toggle.textContent = file.keep ? "Это дубликат" : "Это оригинал";
+    toggle.onclick = () => toggleKeep(g, f);
+    card.appendChild(toggle);
+
+    const notDuplicate = document.createElement("button");
+    notDuplicate.textContent = "Не дубликат";
+    notDuplicate.onclick = () => removeFromGroup(g, f);
+    card.appendChild(notDuplicate);
+    return card;
+  }
+
+  // ---------- действия пользователя (каждое можно отменить) ----------
+  function saveForUndo() {
+    undoStack.push(JSON.stringify(groups));
+  }
+
+  function undo() {
+    if (undoStack.length === 0) return;
+    groups = JSON.parse(undoStack.pop());
+    say("");
+    render();
+  }
+
+  function keepCount(group) {
+    return group.files.filter(file => file.keep).length;
+  }
+
+  // Оригиналов в группе может быть сколько угодно, но хотя бы один должен остаться
+  function toggleKeep(g, f) {
+    const group = groups[g];
+    const file = group.files[f];
+    if (file.keep && keepCount(group) === 1) {
+      say("В группе должен остаться хотя бы один оригинал.");
+      return;
+    }
+    saveForUndo();
+    file.keep = !file.keep;
+    say("");
+    render();
+  }
+
+  // Убирает картинку из группы (ложное совпадение). Файл на диске не трогаем.
+  function removeFromGroup(g, f) {
+    saveForUndo();
+    const group = groups[g];
+    group.files.splice(f, 1);
+    if (keepCount(group) === 0 && group.files.length > 0) group.files[0].keep = true;
+    if (group.files.length < 2) groups.splice(g, 1);
+    say("");
+    render();
+  }
+
+  document.addEventListener("keydown", event => {
+    const typing = event.target && event.target.tagName === "INPUT";
+    if (event.ctrlKey && event.code === "KeyZ" && !typing) {
+      event.preventDefault();
+      undo();
+    }
+  });
+
+  // ---------- удаление ----------
+  async function deleteDuplicates() {
+    const paths = [];
+    groups.forEach(group => group.files.forEach(file => { if (!file.keep) paths.push(file.path); }));
+    if (!confirm("Удалить с диска файлов: " + paths.length + "? Это нельзя отменить.")) return;
+
+    const response = await fetch("/api/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paths: paths }),
+    });
+    const answer = await response.json();
+
+    // Убираем удалённые файлы из показа
+    groups.forEach(group => {
+      group.files = group.files.filter(file => !answer.deleted.includes(file.path));
+      if (group.files.length > 0 && keepCount(group) === 0) group.files[0].keep = true;
+    });
+    groups = groups.filter(group => group.files.length >= 2);
+    undoStack = [];   // файлы с диска не вернуть, поэтому отменять больше нечего
+    render();
+    say("Удалено файлов: " + answer.deleted.length + (answer.errors.length ? ". Ошибки: " + answer.errors.join("; ") : ""));
+  }
+
+  window.onload = resetSettings;   // при открытии страницы подставляем настройки по умолчанию
+</script>
+</body>
+</html>
