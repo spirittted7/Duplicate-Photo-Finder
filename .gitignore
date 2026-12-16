@@ -1,4 +1,4 @@
 .idea
 __pycache__
 models/*.onnx
-desktop.ini
+models/desktop.ini
